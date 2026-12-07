@@ -60,6 +60,8 @@ async function pollForResult(getUrl, deadline, intervalMs = 2000) {
 async function detectWatermark(imageUrl, deadline) {
     const submit = await submitJob(DETECT_URL, { 'input.image': imageUrl, 'input.detect_text': 'false' });
     const final = await pollForResult(submit.urls.get, deadline);
+    // A failed check is an error, not "no logo".
+    if (final.status !== 'SUCCESS') throw new Error(`Detection failed: ${JSON.stringify(final.error || final.status)}`);
     return final.output?.watermark === true;
 }
 
@@ -69,11 +71,150 @@ async function removeWatermark(imageUrl, deadline, box = '0_0_100_100') {
         'input.box1': box,'input.box2': '0_0_0_0', 'input.box3': '0_0_0_0', 'input.box4': '0_0_0_0', 'input.box5': '0_0_0_0'
     });
     const final = await pollForResult(submit.urls.get, deadline);
+    if (final.status !== 'SUCCESS') throw new Error(`Removal failed: ${JSON.stringify(final.error || final.status)}`);
     return final.output?.[0] || null;
 }
 
+// ── Shared photo helpers ──────────────────────────────────────────────────────
+const wixMediaUrl = slug => `https://static.wixstatic.com/media/${slug}`;
+
+async function imageSize(fileId) {
+    const response = /** @type {any} */ (await elevate(files.getFileDescriptor)(fileId));
+    const image = (response?.file || response)?.media?.image?.image;
+    const width = image?.width || Number(String(image).match(/originWidth=(\d+)/)?.[1]);
+    const height = image?.height || Number(String(image).match(/originHeight=(\d+)/)?.[1]);
+    if (!width || !height) throw new Error('Could not read the image size');
+    return { width, height };
+}
+
+// Pixelbin refuses images over 5000px, so those are sent scaled down.
+function pixelbinSource(slug, { width, height }) {
+    if (Math.max(width, height) <= 5000) return { url: wixMediaUrl(slug), width, height };
+    const scale = 4000 / Math.max(width, height);
+    const w = Math.round(width * scale);
+    const h = Math.round(height * scale);
+    return { url: `${wixMediaUrl(slug)}/v1/fit/w_${w},h_${h},q_90/photo.jpg`, width: w, height: h };
+}
+
+// Remove the logo and copy the clean file into Wix Media. Throws on any problem.
+// Only the top-left corner is cleaned, where KW puts its logo, so text elsewhere
+// (floor plans, signs) is left alone.
+async function removeAndImport(img, deadline, elevatedImport) {
+    // Always start from the original, so an earlier bad result is not carried over.
+    const original = img.previousSlug || img.slug;
+    const { url, width, height } = pixelbinSource(original, await imageSize(original));
+    // The logo is sized from the photo's width, so the box height depends on the shape.
+    // Values are percent of the image, starting at the top-left corner.
+    const logoBox = `0_0_27_${Math.min(100, Math.ceil(16.5 * width / height))}`;
+
+    const cleanedUrl = await removeWatermark(url, deadline, logoBox);
+    if (!cleanedUrl) throw new Error('Pixelbin returned no cleaned image');
+
+    const importResult = await elevatedImport(/** @type {any} */ ([{ url: cleanedUrl, mediaType: 'IMAGE' }]));
+    const imported = importResult.results[0];
+    if (!imported.itemMetadata?.success) throw new Error('Could not import the cleaned image into Wix Media');
+
+    const newFileId = imported.item._id;
+    return {
+        ...img, slug: newFileId,
+        src: `wix:image://v1/${newFileId}/_.jpg#originWidth=${width}&originHeight=${height}`,
+        previousSlug: original, // in case we need to go back
+        hasWatermark: true, isWatermarkRemoved: true
+    };
+}
+
+// ── Hourly check and clean ────────────────────────────────────────────────────
+const PHOTOS_AT_ONCE = 10;
+const MAX_PHOTOS_PER_RUN = 30;
+const MAX_TRIES = 3;
+// Errors that mean the Pixelbin account has a problem, not the photo.
+const ACCOUNT_ERROR = /^(Submit|Poll) failed: HTTP (401|402|403|429)\b|credit|quota|usage limit|insufficient/i;
+
+// Pending, including photos the old job marked done without ever checking them.
+const needsCheck = img => Boolean(img.slug) && Boolean(img.src?.startsWith('wix:image://'))
+    && (img.isWatermarkRemoved !== true || typeof img.hasWatermark !== 'boolean')
+    && (img.checkTries || 0) < MAX_TRIES;
+
+// Every live listing, newest first, until there is enough for one run.
+async function findPhotosToCheck(batchNumber, totalBatches) {
+    const found = new Map();
+    let page = await wixData.query('Properties')
+        .eq('kwSource', KW7_SOURCE)
+        .eq('galleryImported', true)
+        .ne('kwStatus', 'removed_from_feed')
+        .descending('_createdDate')
+        .limit(100)
+        .find({ suppressAuth: true, consistentRead: true });
+    for (;;) {
+        for (const property of page.items) {
+            for (const img of property.gallery || []) {
+                const key = `${property._id}:${img.slug}`;
+                if (!needsCheck(img) || stableHash(key) % totalBatches !== batchNumber) continue;
+                found.set(key, { id: property._id, ref: property.kwRef, img });
+                if (found.size === MAX_PHOTOS_PER_RUN) return [...found.values()];
+            }
+        }
+        if (!page.hasNext()) return [...found.values()];
+        page = await page.next();
+    }
+}
+
+// Check first; only a photo with a logo is cleaned.
+async function checkPhoto(img, deadline, elevatedImport) {
+    const { url } = pixelbinSource(img.slug, await imageSize(img.slug));
+    if (!(await detectWatermark(url, deadline))) {
+        return { ...img, hasWatermark: false, isWatermarkRemoved: true };
+    }
+    return removeAndImport(img, deadline, elevatedImport);
+}
+
+// Fresh copy, replace only this photo, write the whole record.
+async function savePhoto({ id, img }, updated) {
+    const fresh = await wixData.get('Properties', id, { suppressAuth: true, consistentRead: true });
+    const gallery = (fresh.gallery || []).map(g => g.slug === img.slug ? updated : g);
+    await wixData.update('Properties', { ...fresh, gallery }, { suppressAuth: true });
+}
+
+// Several photos at a time. A photo is only started if there is time to finish it,
+// and each result is saved as soon as it is ready (one write at a time).
+async function checkPhotos(queue, startBefore, deadline, elevatedImport) {
+    const tally = { checked: 0, removed: 0, failed: 0, accountError: '' };
+    let next = 0;
+    let saving = Promise.resolve();
+    const save = (job, updated) => {
+        saving = saving.then(() => savePhoto(job, updated))
+            .catch(err => log('SAVE_ERR', `${job.ref}: ${err.message}`));
+    };
+    const worker = async () => {
+        while (!tally.accountError && next < queue.length && Date.now() < startBefore) {
+            const job = queue[next++];
+            try {
+                const updated = await checkPhoto(job.img, deadline, elevatedImport);
+                tally.checked++;
+                if (updated.hasWatermark) tally.removed++;
+                save(job, updated);
+            } catch (err) {
+                log('PHASE2_ERR', `${job.ref} [${job.img.slug}]: ${err.message}`);
+                if (ACCOUNT_ERROR.test(err.message)) {
+                    tally.accountError = err.message; // stop, and leave the photo as it was
+                    return;
+                }
+                tally.failed++;
+                // Never marked done on failure; left alone after MAX_TRIES.
+                save(job, {
+                    ...job.img, isWatermarkRemoved: false,
+                    checkTries: (job.img.checkTries || 0) + 1, lastError: err.message
+                });
+            }
+        }
+    };
+    await Promise.all(Array.from({ length: PHOTOS_AT_ONCE }, worker));
+    await saving;
+    return tally;
+}
+
 export const processKw7PipelineCron = webMethod(
-    Permissions.Anyone,
+    Permissions.Admin, // only limits calls from pages; the schedule still runs it
     async (batchNumber, totalBatches) => {
         // Normalize inputs — Wix's cron scheduler and manual calls can both pass
         // explicit `undefined`/`null`, which overrides default parameter values entirely.
@@ -87,11 +228,13 @@ export const processKw7PipelineCron = webMethod(
         let mode = null;
         let status = 'success';
         let errorMessage = '';
+        let details = '';
 
         try {
             // ── PHASE 1: FAST — format-fix raw properties, owned by property hash ──
             // Pure Wix-to-Wix file import, no Pixelbin involved — clears many properties per run.
-            while (Date.now() < HARD_DEADLINE - 10000) {
+            const tried = new Set(); // one failing listing must not use up the whole run
+            while (Date.now() < HARD_DEADLINE - 25000) {
                 const rawPage = await wixData.query('Properties')
                     .eq('kwSource', KW7_SOURCE)
                     .ne('galleryImported', true)
@@ -100,8 +243,9 @@ export const processKw7PipelineCron = webMethod(
 
                 if (rawPage.items.length === 0) break;
 
-                const target = rawPage.items.find(p => stableHash(p._id) % totalBatches === batchNumber);
+                const target = rawPage.items.find(p => !tried.has(p._id) && stableHash(p._id) % totalBatches === batchNumber);
                 if (!target) break; // nothing left owned by this batch
+                tried.add(target._id);
 
                 mode = `fast-format (batch ${batchNumber}/${totalBatches})`;
 
@@ -157,88 +301,18 @@ export const processKw7PipelineCron = webMethod(
                 }
             }
 
-            // ── PHASE 2: SLOW — watermark detect/clean, owned by image hash ──
-            // Only selects images that already have a real Wix slug + correct src
-            // format. Unformatted images (slug missing, raw KW7 URL still in src)
-            // are left for Phase 1 to catch instead of being blindly attempted here.
-            while (Date.now() < HARD_DEADLINE - 8000) {
-                const backlogPage = await wixData.query('Properties')
-                    .eq('kwSource', KW7_SOURCE)
-                    .eq('galleryImported', true)
-                    .limit(50)
-                    .find({ suppressAuth: true, consistentRead: true });
-
-                let target = null;
-                let targetIdx = -1;
-
-                for (const prop of backlogPage.items) {
-                    const gallery = prop.gallery || [];
-                    const idx = gallery.findIndex(img =>
-                        img.isWatermarkRemoved !== true &&
-                        img.slug &&
-                        img.src?.startsWith('wix:image://') &&
-                        (img.failCount || 0) < 3 && // skip permanently-stuck images
-                        stableHash(`${prop._id}:${img.slug}`) % totalBatches === batchNumber
-                    );
-                    if (idx !== -1) { target = prop; targetIdx = idx; break; }
-                }
-
-                if (!target) { log('IDLE', `batch ${batchNumber}: nothing owned pending`); break; }
-
+            // ── PHASE 2: check each photo, clean only where a logo is found ──
+            const queue = await findPhotosToCheck(batchNumber, totalBatches);
+            if (queue.length === 0) {
+                log('IDLE', `batch ${batchNumber}: nothing owned pending`);
+            } else {
                 mode = `watermark-clean (batch ${batchNumber}/${totalBatches})`;
-                const img = target.gallery[targetIdx];
-
-                try {
-                    const viewableUrl = `https://static.wixstatic.com/media/${img.slug}`;
-                    const hasWM = await detectWatermark(viewableUrl, HARD_DEADLINE - 4000);
-
-                    let updatedImg;
-                    if (!hasWM) {
-                        updatedImg = { ...img, hasWatermark: false, isWatermarkRemoved: true };
-                    } else {
-                        const cleanedUrl = await removeWatermark(viewableUrl, HARD_DEADLINE - 3000);
-                        if (cleanedUrl) {
-                            const importResult = await elevatedImport(/** @type {any} */ ([{ url: cleanedUrl, mediaType: 'IMAGE' }]));
-                            const imported = importResult.results[0];
-                            if (imported.itemMetadata?.success) {
-                                const newFileId = imported.item._id;
-                                updatedImg = {
-                                    ...img, slug: newFileId,
-                                    src: `wix:image://v1/${newFileId}/_.jpg#originWidth=1920&originHeight=1080`,
-                                    hasWatermark: true, isWatermarkRemoved: true
-                                };
-                            } else {
-                                updatedImg = { ...img, hasWatermark: true, isWatermarkRemoved: false };
-                            }
-                        } else {
-                            updatedImg = { ...img, hasWatermark: true, isWatermarkRemoved: false };
-                        }
-                    }
-
-                    const freshProp = await wixData.get('Properties', target._id, { suppressAuth: true, consistentRead: true });
-                    const freshGallery = freshProp.gallery || [];
-                    const freshIdx = freshGallery.findIndex(g => g.slug === img.slug);
-                    if (freshIdx !== -1) freshGallery[freshIdx] = updatedImg;
-                    await wixData.update('Properties', { ...freshProp, gallery: freshGallery }, { suppressAuth: true });
-                    processedCount++;
-
-                } catch (err) {
-                    log('PHASE2_ERR', `${target.kwRef} [${img.slug}]: ${err.message}`);
-                    const freshProp = await wixData.get('Properties', target._id, { suppressAuth: true, consistentRead: true });
-                    const freshGallery = freshProp.gallery || [];
-                    const freshIdx = freshGallery.findIndex(g => g.slug === img.slug);
-                    if (freshIdx !== -1) {
-                        const failCount = (freshGallery[freshIdx].failCount || 0) + 1;
-                        freshGallery[freshIdx] = {
-                            ...img,
-                            failCount,
-                            lastError: err.message,
-                            // After 3 failed attempts, stop retrying — mark done to unblock the queue
-                            isWatermarkRemoved: failCount >= 3 ? true : false
-                        };
-                    }
-                    await wixData.update('Properties', { ...freshProp, gallery: freshGallery }, { suppressAuth: true });
-                    // NO break here — loop continues to next image instead of freezing the whole run
+                const tally = await checkPhotos(queue, HARD_DEADLINE - 22000, HARD_DEADLINE - 4000, elevatedImport);
+                processedCount += tally.checked;
+                details = `checked ${tally.checked}: ${tally.removed} logos removed, ${tally.checked - tally.removed} had none, ${tally.failed} failed`;
+                if (tally.accountError) {
+                    status = 'error';
+                    errorMessage = `Stopped: ${tally.accountError}`;
                 }
             }
         } catch (err) {
@@ -250,14 +324,14 @@ export const processKw7PipelineCron = webMethod(
             await wixData.insert('CronRunLogs', {
                 jobName: 'processKw7PipelineCron', trigger: `batch ${batchNumber}/${totalBatches}`,
                 startedAt, finishedAt: new Date(), status, processedCount, mode: mode || 'idle',
-                summaryText: `Processed ${processedCount} items in mode: ${mode || 'idle'}`, errorMessage
+                summaryText: `Processed ${processedCount} items in mode: ${mode || 'idle'}. ${details}`, errorMessage
             }, { suppressAuth: true });
         } catch (logErr) {
             log('LOG_WRITE_FAIL', logErr.message);
         }
 
-        log('DONE', `batch ${batchNumber}/${totalBatches} — processed ${processedCount} items, mode: ${mode || 'idle'}`);
-        return { success: true, processedCount, mode, batchNumber, totalBatches };
+        log('DONE', `batch ${batchNumber}/${totalBatches} — processed ${processedCount} items, mode: ${mode || 'idle'}. ${details} ${errorMessage}`);
+        return { success: status === 'success', processedCount, mode, details, errorMessage, batchNumber, totalBatches };
     }
 );
 
@@ -273,44 +347,6 @@ const PROPERTY_ID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 const NUMBER_TARGET = new RegExp(`(${PROPERTY_ID})\\s*[:\\s]\\s*(\\d+)(?![0-9a-f-])`, 'gi');
 const OPEN_PHOTO_LINK = new RegExp(`(${PROPERTY_ID})\\?[^\\s,"]*?pgid=[^\\s,&"]*?([0-9a-f]{6}_[0-9a-f]{32})`, 'gi');
 const PHOTOS_PER_RUN = 10; // processed at the same time, so one run fits the time limit
-
-const wixMediaUrl = slug => `https://static.wixstatic.com/media/${slug}`;
-
-async function imageSize(fileId) {
-    const response = /** @type {any} */ (await elevate(files.getFileDescriptor)(fileId));
-    const image = (response?.file || response)?.media?.image?.image;
-    const width = image?.width || Number(String(image).match(/originWidth=(\d+)/)?.[1]);
-    const height = image?.height || Number(String(image).match(/originHeight=(\d+)/)?.[1]);
-    if (!width || !height) throw new Error('Could not read the image size');
-    return { width, height };
-}
-
-// Remove the logo and copy the clean file into Wix Media. Throws on any problem,
-// so a failed photo is left as it was.
-async function removeAndImport(img, deadline, elevatedImport) {
-    // Always start from the original, so an earlier bad result is not carried over.
-    const original = img.previousSlug || img.slug;
-    const { width, height } = await imageSize(original);
-    // The logo is sized from the photo's width, so the box height depends on the shape.
-    // Values are percent of the image, starting at the top-left corner.
-    const logoBox = `0_0_27_${Math.min(100, Math.ceil(16.5 * width / height))}`;
-
-    const cleanedUrl = await removeWatermark(wixMediaUrl(original), deadline, logoBox);
-    if (!cleanedUrl) throw new Error('Pixelbin returned no cleaned image');
-
-    const importResult = await elevatedImport(/** @type {any} */ ([{ url: cleanedUrl, mediaType: 'IMAGE' }]));
-    const imported = importResult.results[0];
-    if (!imported.itemMetadata?.success) throw new Error('Could not import the cleaned image into Wix Media');
-
-    const newFileId = imported.item._id;
-    return {
-        ...img, slug: newFileId,
-        src: `wix:image://v1/${newFileId}/_.jpg#originWidth=${width}&originHeight=${height}`,
-        previousSlug: original, // in case we need to go back
-        hasWatermark: true, isWatermarkRemoved: true,
-        forcedRemoval: true // so running the same input again does not pay twice
-    };
-}
 
 export const fixPhotos = webMethod(
     Permissions.Admin,
@@ -343,7 +379,8 @@ export const fixPhotos = webMethod(
 
         await Promise.all(jobs.filter(job => !job.skip).slice(0, PHOTOS_PER_RUN).map(async job => {
             try {
-                job.updated = await removeAndImport(job.img, deadline, elevatedImport);
+                const cleaned = await removeAndImport(job.img, deadline, elevatedImport);
+                job.updated = { ...cleaned, forcedRemoval: true }; // so the same input does not pay twice
             } catch (err) {
                 job.error = err.message;
             }
