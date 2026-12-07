@@ -63,10 +63,10 @@ async function detectWatermark(imageUrl, deadline) {
     return final.output?.watermark === true;
 }
 
-async function removeWatermark(imageUrl, deadline) {
+async function removeWatermark(imageUrl, deadline, box = '0_0_100_100') {
     const submit = await submitJob(REMOVE_URL, {
         'input.image': imageUrl, 'input.mask': '', 'input.rem_text': 'true', 'input.rem_logo': 'true',
-        'input.box1': '0_0_100_100', 'input.box2': '0_0_0_0', 'input.box3': '0_0_0_0', 'input.box4': '0_0_0_0', 'input.box5': '0_0_0_0'
+        'input.box1': box,'input.box2': '0_0_0_0', 'input.box3': '0_0_0_0', 'input.box4': '0_0_0_0', 'input.box5': '0_0_0_0'
     });
     const final = await pollForResult(submit.urls.get, deadline);
     return final.output?.[0] || null;
@@ -262,22 +262,40 @@ export const processKw7PipelineCron = webMethod(
 );
 
 // ── Fix single photos where the logo is still there ───────────────────────────
-// Skips the detector (it misses some logos) and removes straight away, 1 credit each.
-// Run fixPhotos from the editor's test panel. Input, one or several:
-//   <property link or ID>:<photo number>, <property link or ID>:<photo number>
-// The photo number is the position on the property page, starting at 1.
+// Skips the detector (it misses some logos) and only cleans the top-left corner,
+// where KW puts its logo, so text elsewhere (floor plans, signs) is left alone.
+// Run fixPhotos from the editor's test panel, 1 credit per photo. Input, one or several:
+//   the address bar link copied while the photo is open full screen, or
+//   <property link or ID>:<photo number>   (position on the page, starting at 1)
 // With no input it does the two photos the detector missed on the client's listings.
 const DEFAULT_MISSED_PHOTOS = 'febe0c84-4ae2-41b7-91f3-e1f4a36bd214:10, 7a2ed8e3-1f3b-4868-9a88-0e0e5c582a7d:9';
-const TARGET_PATTERN = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\s*[:\s]\s*(\d+)/gi;
+const PROPERTY_ID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+const NUMBER_TARGET = new RegExp(`(${PROPERTY_ID})\\s*[:\\s]\\s*(\\d+)(?![0-9a-f-])`, 'gi');
+const OPEN_PHOTO_LINK = new RegExp(`(${PROPERTY_ID})\\?[^\\s,"]*?pgid=[^\\s,&"]*?([0-9a-f]{6}_[0-9a-f]{32})`, 'gi');
 const PHOTOS_PER_RUN = 10; // processed at the same time, so one run fits the time limit
 
 const wixMediaUrl = slug => `https://static.wixstatic.com/media/${slug}`;
 
+async function imageSize(fileId) {
+    const response = /** @type {any} */ (await elevate(files.getFileDescriptor)(fileId));
+    const image = (response?.file || response)?.media?.image?.image;
+    const width = image?.width || Number(String(image).match(/originWidth=(\d+)/)?.[1]);
+    const height = image?.height || Number(String(image).match(/originHeight=(\d+)/)?.[1]);
+    if (!width || !height) throw new Error('Could not read the image size');
+    return { width, height };
+}
+
 // Remove the logo and copy the clean file into Wix Media. Throws on any problem,
 // so a failed photo is left as it was.
 async function removeAndImport(img, deadline, elevatedImport) {
-    const url = wixMediaUrl(img.slug);
-    const cleanedUrl = await removeWatermark(url, deadline);
+    // Always start from the original, so an earlier bad result is not carried over.
+    const original = img.previousSlug || img.slug;
+    const { width, height } = await imageSize(original);
+    // The logo is sized from the photo's width, so the box height depends on the shape.
+    // Values are percent of the image, starting at the top-left corner.
+    const logoBox = `0_0_27_${Math.min(100, Math.ceil(16.5 * width / height))}`;
+
+    const cleanedUrl = await removeWatermark(wixMediaUrl(original), deadline, logoBox);
     if (!cleanedUrl) throw new Error('Pixelbin returned no cleaned image');
 
     const importResult = await elevatedImport(/** @type {any} */ ([{ url: cleanedUrl, mediaType: 'IMAGE' }]));
@@ -287,8 +305,8 @@ async function removeAndImport(img, deadline, elevatedImport) {
     const newFileId = imported.item._id;
     return {
         ...img, slug: newFileId,
-        src: `wix:image://v1/${newFileId}/_.jpg#originWidth=1920&originHeight=1080`,
-        previousSlug: img.previousSlug || img.slug, // the original file, in case we need to go back
+        src: `wix:image://v1/${newFileId}/_.jpg#originWidth=${width}&originHeight=${height}`,
+        previousSlug: original, // in case we need to go back
         hasWatermark: true, isWatermarkRemoved: true,
         forcedRemoval: true // so running the same input again does not pay twice
     };
@@ -302,21 +320,26 @@ export const fixPhotos = webMethod(
         const readFresh = id => wixData.get('Properties', id, { suppressAuth: true, consistentRead: true });
 
         const text = String(input ?? '').trim() || DEFAULT_MISSED_PHOTOS;
-        const targets = new Map();
-        for (const [, id, photo] of text.matchAll(TARGET_PATTERN)) {
-            targets.set(`${id.toLowerCase()}:${Number(photo)}`, { id: id.toLowerCase(), photo: Number(photo) });
-        }
-        if (targets.size === 0) return { error: 'Input not understood. Use: property link or ID, then : and the photo number' };
+        const asked = [
+            ...[...text.matchAll(NUMBER_TARGET)].map(m => ({ id: m[1].toLowerCase(), photo: Number(m[2]) })),
+            ...[...text.matchAll(OPEN_PHOTO_LINK)].map(m => ({ id: m[1].toLowerCase(), file: m[2].toLowerCase() }))
+        ];
+        if (asked.length === 0) return { error: 'Input not understood. Paste the link of the open photo, or property ID : photo number' };
 
-        const jobs = [];
-        for (const { id, photo } of targets.values()) {
+        const found = new Map(); // keyed so the same photo is never paid for twice
+        for (const { id, photo, file } of asked) {
             const property = await readFresh(id);
-            const img = property?.gallery?.[photo - 1];
+            const gallery = property?.gallery || [];
+            const number = file
+                ? gallery.findIndex(g => g.slug?.startsWith(file) || g.previousSlug?.startsWith(file)) + 1
+                : photo;
+            const img = gallery[number - 1];
             const skip = !property ? 'listing not found'
-                : !img?.slug ? 'no photo with that number'
+                : !img?.slug ? (file ? 'that photo is not on this listing' : 'no photo with that number')
                 : img.forcedRemoval ? 'already done' : null;
-            jobs.push({ id, photo, img, skip, listing: property?.kwRef || id });
+            found.set(`${id}:${number || file}`, { id, photo: number, img, skip, listing: property?.kwRef || id });
         }
+        const jobs = [...found.values()];
 
         await Promise.all(jobs.filter(job => !job.skip).slice(0, PHOTOS_PER_RUN).map(async job => {
             try {
