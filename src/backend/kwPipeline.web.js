@@ -261,26 +261,22 @@ export const processKw7PipelineCron = webMethod(
     }
 );
 
-// ── ONE-OFF: clean the two listings the client reported ───────────────────────
-// The hourly job above never reaches them (it only looks at 50 properties).
-// Run fixClientListings from the editor's test panel (no input needed), and run it
-// again until "remaining" is 0. It only touches these two properties.
-const CLIENT_REPORTED_LISTINGS = [
-    'febe0c84-4ae2-41b7-91f3-e1f4a36bd214',
-    '7a2ed8e3-1f3b-4868-9a88-0e0e5c582a7d'
-];
+// ── Fix single photos where the logo is still there ───────────────────────────
+// Skips the detector (it misses some logos) and removes straight away, 1 credit each.
+// Run fixPhotos from the editor's test panel. Input, one or several:
+//   <property link or ID>:<photo number>, <property link or ID>:<photo number>
+// The photo number is the position on the property page, starting at 1.
+// With no input it does the two photos the detector missed on the client's listings.
+const DEFAULT_MISSED_PHOTOS = 'febe0c84-4ae2-41b7-91f3-e1f4a36bd214:10, 7a2ed8e3-1f3b-4868-9a88-0e0e5c582a7d:9';
+const TARGET_PATTERN = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\s*[:\s]\s*(\d+)/gi;
 const PHOTOS_PER_RUN = 10; // processed at the same time, so one run fits the time limit
 
 const wixMediaUrl = slug => `https://static.wixstatic.com/media/${slug}`;
 
-// Detect, and if there is a logo remove it and copy the clean file into Wix Media.
-// Throws on any problem, so a failed photo stays pending instead of being marked done.
-async function cleanPhoto(img, deadline, elevatedImport) {
+// Remove the logo and copy the clean file into Wix Media. Throws on any problem,
+// so a failed photo is left as it was.
+async function removeAndImport(img, deadline, elevatedImport) {
     const url = wixMediaUrl(img.slug);
-    if (!(await detectWatermark(url, deadline))) {
-        return { ...img, hasWatermark: false, isWatermarkRemoved: true };
-    }
-
     const cleanedUrl = await removeWatermark(url, deadline);
     if (!cleanedUrl) throw new Error('Pixelbin returned no cleaned image');
 
@@ -292,55 +288,64 @@ async function cleanPhoto(img, deadline, elevatedImport) {
     return {
         ...img, slug: newFileId,
         src: `wix:image://v1/${newFileId}/_.jpg#originWidth=1920&originHeight=1080`,
-        previousSlug: img.slug, // the watermarked file, in case we need to go back
-        hasWatermark: true, isWatermarkRemoved: true
+        previousSlug: img.previousSlug || img.slug, // the original file, in case we need to go back
+        hasWatermark: true, isWatermarkRemoved: true,
+        forcedRemoval: true // so running the same input again does not pay twice
     };
 }
 
-export const fixClientListings = webMethod(
+export const fixPhotos = webMethod(
     Permissions.Admin,
-    async () => {
+    async (input) => {
         const deadline = Date.now() + 40 * 1000;
         const elevatedImport = elevate(files.bulkImportFile);
         const readFresh = id => wixData.get('Properties', id, { suppressAuth: true, consistentRead: true });
 
-        const properties = (await Promise.all(CLIENT_REPORTED_LISTINGS.map(readFresh))).filter(Boolean);
+        const text = String(input ?? '').trim() || DEFAULT_MISSED_PHOTOS;
+        const targets = new Map();
+        for (const [, id, photo] of text.matchAll(TARGET_PATTERN)) {
+            targets.set(`${id.toLowerCase()}:${Number(photo)}`, { id: id.toLowerCase(), photo: Number(photo) });
+        }
+        if (targets.size === 0) return { error: 'Input not understood. Use: property link or ID, then : and the photo number' };
 
-        const queue = [];
-        for (const property of properties) {
-            (property.gallery || []).forEach((img, i) => {
-                if (img.slug && img.isWatermarkRemoved !== true) queue.push({ property, img, photo: i + 1 });
-            });
+        const jobs = [];
+        for (const { id, photo } of targets.values()) {
+            const property = await readFresh(id);
+            const img = property?.gallery?.[photo - 1];
+            const skip = !property ? 'listing not found'
+                : !img?.slug ? 'no photo with that number'
+                : img.forcedRemoval ? 'already done' : null;
+            jobs.push({ id, photo, img, skip, listing: property?.kwRef || id });
         }
 
-        const results = await Promise.all(queue.slice(0, PHOTOS_PER_RUN).map(async job => {
+        await Promise.all(jobs.filter(job => !job.skip).slice(0, PHOTOS_PER_RUN).map(async job => {
             try {
-                return { ...job, updated: await cleanPhoto(job.img, deadline, elevatedImport) };
+                job.updated = await removeAndImport(job.img, deadline, elevatedImport);
             } catch (err) {
-                return { ...job, error: err.message };
+                job.error = err.message;
             }
         }));
 
         // One write per property, on a fresh copy, replacing only the photos processed here.
-        for (const { _id } of properties) {
-            const done = results.filter(r => r.updated && r.property._id === _id);
-            if (done.length === 0) continue;
-            const fresh = await readFresh(_id);
-            const gallery = (fresh.gallery || []).map(img => done.find(r => r.img.slug === img.slug)?.updated || img);
+        const done = jobs.filter(job => job.updated);
+        for (const id of new Set(done.map(job => job.id))) {
+            const fresh = await readFresh(id);
+            const gallery = (fresh.gallery || []).map(img =>
+                done.find(job => job.id === id && job.img.slug === img.slug)?.updated || img);
             await wixData.update('Properties', { ...fresh, gallery }, { suppressAuth: true });
         }
 
-        const remaining = queue.length - results.filter(r => r.updated).length;
-        log('CLIENT_FIX', `processed ${results.length}, remaining ${remaining}`);
+        const failed = jobs.filter(job => job.error).length;
+        const waiting = jobs.filter(job => !job.skip && !job.updated && !job.error).length;
+        log('FIX_PHOTOS', `cleaned ${done.length}, failed ${failed}, waiting ${waiting}, skipped ${jobs.filter(job => job.skip).length}`);
 
         return {
-            remaining,
-            photos: results.map(r => ({
-                listing: r.property.kwRef,
-                photo: r.photo,
-                result: r.error ? `not done: ${r.error}` : r.updated.hasWatermark ? 'logo removed' : 'no logo found',
-                before: wixMediaUrl(r.img.slug),
-                after: r.updated ? wixMediaUrl(r.updated.slug) : null
+            waiting, // if above 0, run again with the same input
+            photos: jobs.map(job => ({
+                listing: job.listing,
+                photo: job.photo,
+                result: job.skip || (job.error ? `not done: ${job.error}` : job.updated ? 'cleaned, please check' : 'not run yet'),
+                after: job.updated ? wixMediaUrl(job.updated.slug) : null
             }))
         };
     }
